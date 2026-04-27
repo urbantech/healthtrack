@@ -164,8 +164,7 @@ export default function DashboardPage() {
   };
 
   const handleDismissInsight = async (id: string) => {
-    const { supabase } = await import('@/lib/supabase');
-    await supabase.from('ai_insights').update({ dismissed: true }).eq('id', id);
+    await fetch(`/api/insights/generate?id=${id}`, { method: 'DELETE' });
     setInsights((prev) => prev.filter((i) => i.id !== id));
   };
 

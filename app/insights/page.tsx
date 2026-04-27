@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
-import { supabase } from '@/lib/supabase';
 import { AIInsight } from '@/lib/types';
 import { timeAgo } from '@/lib/utils';
 
@@ -56,18 +55,17 @@ export default function InsightsPage() {
   useEffect(() => {
     fetch('/api/insights/generate').then((r) => r.json()).then((d) => setInsights(d.insights ?? []));
 
-    const sevenDaysAgo = new Date(); sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
     Promise.all([
-      supabase.from('daily_biometrics').select('id', { count: 'exact', head: true }),
-      supabase.from('meals').select('id', { count: 'exact', head: true }).gte('datetime', sevenDaysAgo.toISOString()),
-      supabase.from('supplement_logs').select('id', { count: 'exact', head: true }),
-      supabase.from('symptoms').select('id', { count: 'exact', head: true }),
+      fetch('/api/biometrics/log').then((r) => r.json()),
+      fetch('/api/food/log').then((r) => r.json()),
+      fetch('/api/supplements/log').then((r) => r.json()),
+      fetch('/api/symptoms/log').then((r) => r.json()),
     ]).then(([bio, meals, sups, syms]) => {
       setStats({
-        biometricDays: bio.count ?? 0,
-        mealsLogged: meals.count ?? 0,
-        supplementsLogged: sups.count ?? 0,
-        symptomsRecorded: syms.count ?? 0,
+        biometricDays: Array.isArray(bio) ? bio.length : 0,
+        mealsLogged: Array.isArray(meals) ? meals.length : 0,
+        supplementsLogged: Array.isArray(sups?.logs ?? sups) ? (sups?.logs ?? sups).length : 0,
+        symptomsRecorded: Array.isArray(syms) ? syms.length : 0,
       });
     });
   }, []);
@@ -87,7 +85,7 @@ export default function InsightsPage() {
   };
 
   const handleDismiss = async (id: string) => {
-    await supabase.from('ai_insights').update({ dismissed: true }).eq('id', id);
+    await fetch(`/api/insights/generate?id=${id}`, { method: 'DELETE' });
     setInsights((prev) => prev.filter((i) => i.id !== id));
   };
 

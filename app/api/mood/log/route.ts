@@ -55,7 +55,7 @@ export async function GET() {
           recorded_at: { $gte: fourteenDaysAgo.toISOString() },
         },
         sort: { recorded_at: -1 },
-        limit: 1000,
+        limit: 100,
       }),
     });
 

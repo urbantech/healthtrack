@@ -25,6 +25,7 @@ export async function POST(req: NextRequest) {
       triggers,
       notes,
       onset_time: new Date().toISOString(),
+      created_at: new Date().toISOString(),
     };
 
     const res = await fetch(`${ZERODB_BASE}/zerodb/tables/${TABLE}/rows`, {
@@ -57,7 +58,7 @@ export async function GET() {
           onset_time: { $gte: thirtyDaysAgo.toISOString() },
         },
         sort: { onset_time: -1 },
-        limit: 1000,
+        limit: 200,
       }),
     });
 
