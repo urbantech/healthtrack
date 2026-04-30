@@ -1,35 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { TABLES } from '@/lib/zerodb';
+import { db, TABLES } from '@/lib/zerodb';
 import type { DailyBiometric } from '@/lib/types';
 
-const ZERODB_BASE = 'https://api.ainative.studio';
-const TABLE = TABLES.BIOMETRICS;
-
-/**
- * Helper: execute a ZeroDB REST call and return the parsed JSON body.
- * Throws on non-2xx responses so callers can rely on a single catch block.
- */
-async function zerodbFetch<T = unknown>(
-  path: string,
-  method: 'POST' | 'PUT',
-  body: Record<string, unknown>,
-): Promise<T> {
-  const res = await fetch(`${ZERODB_BASE}${path}`, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`ZeroDB ${method} ${path} failed (${res.status}): ${text}`);
-  }
-
-  return res.json() as Promise<T>;
-}
+const strip = (r: any) => {
+  const { _row_id, ...rest } = r;
+  return rest;
+};
 
 // ---------------------------------------------------------------------------
 // POST  - upsert today's biometric record
@@ -48,77 +24,53 @@ export async function POST(req: NextRequest) {
       notes,
     } = body;
 
-    // Determine today's date boundaries (local midnight → next midnight)
+    // Determine today's date boundaries (local midnight -> next midnight)
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const tomorrow = new Date(today);
     tomorrow.setDate(tomorrow.getDate() + 1);
 
+    const todayISO = today.toISOString();
+    const tomorrowISO = tomorrow.toISOString();
+
     // Check for an existing record created today
-    const queryResult = await zerodbFetch<{ rows: DailyBiometric[] }>(
-      `/zerodb/tables/${TABLE}/query`,
-      'POST',
-      {
-        filter: {
-          date: {
-            $gte: today.toISOString(),
-            $lt: tomorrow.toISOString(),
-          },
-        },
-        sort: { date: 1 },
-        limit: 1,
-      },
+    const rows = await db.query(
+      TABLES.BIOMETRICS,
+      { date: { $gte: todayISO, $lt: tomorrowISO } },
+      { limit: 1 },
     );
 
-    const existing = queryResult.rows?.[0];
+    const existing = rows?.[0];
 
     const fields = {
-      weight,
-      bp_systolic: bpSystolic,
-      bp_diastolic: bpDiastolic,
-      heart_rate: heartRate,
-      temperature,
-      blood_glucose: bloodGlucose,
-      spo2,
-      notes,
+      weight: weight ?? null,
+      bp_systolic: bpSystolic ?? null,
+      bp_diastolic: bpDiastolic ?? null,
+      heart_rate: heartRate ?? null,
+      temperature: temperature ?? null,
+      blood_glucose: bloodGlucose ?? null,
+      spo2: spo2 ?? null,
+      notes: notes ?? null,
     };
 
     let saved: DailyBiometric;
 
-    if (existing) {
+    if (existing && existing._row_id) {
       // Update the existing record
-      const updateResult = await zerodbFetch<{ rows: DailyBiometric[] }>(
-        `/zerodb/tables/${TABLE}/rows`,
-        'PUT',
-        {
-          filter: { id: existing.id },
-          update: { $set: fields },
-        },
-      );
-      saved = updateResult.rows?.[0] ?? { ...existing, ...fields };
+      const result = await db.update(TABLES.BIOMETRICS, existing._row_id, fields);
+      saved = strip(result?.row_data ?? { ...existing, ...fields });
     } else {
       // Insert a new record
       const now = new Date().toISOString();
-      const newRecord: DailyBiometric = {
+      const newRecord = {
         id: crypto.randomUUID(),
         date: now,
         created_at: now,
-        weight: weight ?? null,
-        bp_systolic: bpSystolic ?? null,
-        bp_diastolic: bpDiastolic ?? null,
-        heart_rate: heartRate ?? null,
-        temperature: temperature ?? null,
-        blood_glucose: bloodGlucose ?? null,
-        spo2: spo2 ?? null,
-        notes: notes ?? null,
+        ...fields,
       };
 
-      const insertResult = await zerodbFetch<{ rows: DailyBiometric[] }>(
-        `/zerodb/tables/${TABLE}/rows`,
-        'POST',
-        { rows: [newRecord] },
-      );
-      saved = insertResult.rows?.[0] ?? newRecord;
+      const result = await db.insert(TABLES.BIOMETRICS, newRecord);
+      saved = strip(result?.row_data ?? newRecord);
     }
 
     return NextResponse.json(saved);
@@ -134,20 +86,20 @@ export async function GET() {
   try {
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+    const thirtyDaysAgoISO = thirtyDaysAgo.toISOString();
 
-    const queryResult = await zerodbFetch<{ rows: DailyBiometric[] }>(
-      `/zerodb/tables/${TABLE}/query`,
-      'POST',
-      {
-        filter: {
-          date: { $gte: thirtyDaysAgo.toISOString() },
-        },
-        sort: { date: 1 },
-        limit: 100,
-      },
+    const rows = await db.query(
+      TABLES.BIOMETRICS,
+      { date: { $gte: thirtyDaysAgoISO } },
+      { limit: 100 },
     );
 
-    return NextResponse.json(queryResult.rows ?? []);
+    // Sort by date ascending and strip _row_id from each row
+    const sorted = (rows ?? [])
+      .map(strip)
+      .sort((a: any, b: any) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+    return NextResponse.json(sorted);
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }

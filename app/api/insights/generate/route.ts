@@ -1,75 +1,11 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { db, TABLES } from '@/lib/zerodb';
 
-const ZERODB_BASE_URL = 'https://api.ainative.studio';
-
-/**
- * Query rows from a ZeroDB table with a date filter.
- */
-async function queryTable(
-  table: string,
-  dateField: string,
-  sinceISO: string
-): Promise<unknown[]> {
-  const res = await fetch(`${ZERODB_BASE_URL}/zerodb/tables/${table}/query`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-    },
-    body: JSON.stringify({
-      filter: { [dateField]: { $gte: sinceISO } },
-    }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`ZeroDB query error on ${table}: ${res.status}`);
-  }
-
-  const json = await res.json();
-  return json.data ?? json.rows ?? json ?? [];
-}
-
-/**
- * Delete rows from a ZeroDB table matching a filter.
- */
-async function deleteRows(
-  table: string,
-  filter: Record<string, unknown>
-): Promise<void> {
-  const res = await fetch(`${ZERODB_BASE_URL}/zerodb/tables/${table}/rows`, {
-    method: 'DELETE',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-    },
-    body: JSON.stringify({ filter }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`ZeroDB delete error on ${table}: ${res.status}`);
-  }
-}
-
-/**
- * Insert rows into a ZeroDB table.
- */
-async function insertRows(
-  table: string,
-  rows: Record<string, unknown>[]
-): Promise<void> {
-  const res = await fetch(`${ZERODB_BASE_URL}/zerodb/tables/${table}/rows`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-    },
-    body: JSON.stringify({ rows }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`ZeroDB insert error on ${table}: ${res.status}`);
-  }
-}
+/** Strip the internal _row_id before returning data to the client. */
+const strip = (r: any) => {
+  const { _row_id, ...rest } = r;
+  return rest;
+};
 
 /**
  * POST /api/insights/generate
@@ -83,10 +19,7 @@ export async function POST() {
   try {
     const apiKey = process.env.ANTHROPIC_API_KEY;
     if (!apiKey) {
-      return NextResponse.json(
-        { error: 'ANTHROPIC_API_KEY not configured', insights: [] },
-        { status: 200 }
-      );
+      return NextResponse.json({ insights: [] });
     }
 
     const fourteenDaysAgo = new Date();
@@ -96,21 +29,22 @@ export async function POST() {
     // Fetch 14-day data from all 6 health tables in parallel
     const [biometrics, meals, symptoms, moodChecks, hydration, supplementLogs] =
       await Promise.all([
-        queryTable('daily_biometrics', 'date', sinceISO),
-        queryTable('meals', 'datetime', sinceISO),
-        queryTable('symptoms', 'onset_time', sinceISO),
-        queryTable('mood_checks', 'recorded_at', sinceISO),
-        queryTable('hydration', 'logged_at', sinceISO),
-        queryTable('supplement_logs', 'taken_at', sinceISO),
+        db.query(TABLES.BIOMETRICS, { date: { $gte: sinceISO } }, { limit: 500 }),
+        db.query(TABLES.MEALS, { datetime: { $gte: sinceISO } }, { limit: 500 }),
+        db.query(TABLES.SYMPTOMS, { onset_time: { $gte: sinceISO } }, { limit: 500 }),
+        db.query(TABLES.MOOD_CHECKS, { recorded_at: { $gte: sinceISO } }, { limit: 500 }),
+        db.query(TABLES.HYDRATION, { logged_at: { $gte: sinceISO } }, { limit: 500 }),
+        db.query(TABLES.SUPPLEMENT_LOGS, { taken_at: { $gte: sinceISO } }, { limit: 500 }),
       ]);
 
+    // Strip _row_id from all rows before sending to Claude
     const healthData = {
-      biometrics,
-      meals,
-      symptoms,
-      moodChecks,
-      hydration,
-      supplementLogs,
+      biometrics: biometrics.map(strip),
+      meals: meals.map(strip),
+      symptoms: symptoms.map(strip),
+      moodChecks: moodChecks.map(strip),
+      hydration: hydration.map(strip),
+      supplementLogs: supplementLogs.map(strip),
     };
 
     // Send health data to Claude for insight generation
@@ -153,11 +87,12 @@ export async function POST() {
     }
 
     // Delete old non-dismissed insights before inserting new ones
-    await deleteRows('ai_insights', { dismissed: false });
+    await db.deleteWhere(TABLES.AI_INSIGHTS, { dismissed: false });
 
-    if (insights.length > 0) {
-      const now = new Date().toISOString();
-      const insightRows = insights.map((ins) => ({
+    // Insert each insight one at a time (no bulk API)
+    const now = new Date().toISOString();
+    for (const ins of insights) {
+      await db.insert(TABLES.AI_INSIGHTS, {
         id: crypto.randomUUID(),
         type: ins.type,
         title: ins.title,
@@ -165,14 +100,13 @@ export async function POST() {
         confidence_score: ins.confidenceScore ?? 0.5,
         dismissed: false,
         generated_at: now,
-      }));
-      await insertRows('ai_insights', insightRows);
+      });
     }
 
-    // Return all non-dismissed insights sorted by generated_at descending
-    const freshData = await queryNonDismissedInsights();
+    // Return all non-dismissed insights
+    const final = await db.query(TABLES.AI_INSIGHTS, { dismissed: false }, { limit: 100 });
 
-    return NextResponse.json({ insights: freshData });
+    return NextResponse.json({ insights: final.map(strip) });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
@@ -185,36 +119,40 @@ export async function POST() {
  */
 export async function GET() {
   try {
-    const data = await queryNonDismissedInsights();
-    return NextResponse.json({ insights: data });
+    const rows = await db.query(TABLES.AI_INSIGHTS, { dismissed: false }, { limit: 100 });
+    const sorted = rows
+      .map(strip)
+      .sort((a: any, b: any) =>
+        (b.generated_at ?? '').localeCompare(a.generated_at ?? '')
+      );
+    return NextResponse.json({ insights: sorted });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }
 
 /**
- * Fetch non-dismissed insights from ZeroDB, sorted by generated_at descending.
+ * DELETE /api/insights/generate?id=...
+ *
+ * Dismiss a single insight by marking it as dismissed.
  */
-async function queryNonDismissedInsights(): Promise<unknown[]> {
-  const res = await fetch(
-    `${ZERODB_BASE_URL}/zerodb/tables/ai_insights/query`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-      },
-      body: JSON.stringify({
-        filter: { dismissed: false },
-        sort: { generated_at: -1 },
-      }),
+export async function DELETE(req: NextRequest) {
+  try {
+    const id = req.nextUrl.searchParams.get('id');
+    if (!id) {
+      return NextResponse.json({ error: 'Missing id query parameter' }, { status: 400 });
     }
-  );
 
-  if (!res.ok) {
-    throw new Error(`ZeroDB query error on ai_insights: ${res.status}`);
+    const rows = await db.query(TABLES.AI_INSIGHTS, { id }, { limit: 1 });
+    if (rows.length > 0) {
+      await db.update(TABLES.AI_INSIGHTS, rows[0]._row_id, {
+        ...strip(rows[0]),
+        dismissed: true,
+      });
+    }
+
+    return NextResponse.json({ ok: true });
+  } catch (error) {
+    return NextResponse.json({ error: String(error) }, { status: 500 });
   }
-
-  const json = await res.json();
-  return json.data ?? json.rows ?? json ?? [];
 }

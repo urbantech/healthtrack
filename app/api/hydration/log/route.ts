@@ -1,39 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { db, TABLES } from '@/lib/zerodb';
 
-const ZERODB_BASE = 'https://api.ainative.studio';
-const TABLE = 'hydration';
-
-function headers() {
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-  };
-}
+const strip = (r: any) => {
+  const { _row_id, ...rest } = r;
+  return rest;
+};
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { amountMl, beverage } = body;
+    const now = new Date().toISOString();
 
-    const row = {
+    const result = await db.insert(TABLES.HYDRATION, {
       id: crypto.randomUUID(),
-      amount_ml: amountMl,
-      beverage: beverage ?? 'water',
-      logged_at: new Date().toISOString(),
-    };
-
-    const res = await fetch(`${ZERODB_BASE}/zerodb/tables/${TABLE}/rows`, {
-      method: 'POST',
-      headers: headers(),
-      body: JSON.stringify({ rows: [row] }),
+      amount_ml: body.amountMl,
+      beverage: body.beverage ?? 'water',
+      logged_at: now,
     });
 
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`ZeroDB insert failed (${res.status}): ${err}`);
-    }
-
-    return NextResponse.json(row);
+    return NextResponse.json(strip(result.row_data));
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
@@ -43,30 +28,16 @@ export async function GET() {
   try {
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+    const todayStartISO = today.toISOString();
 
-    const res = await fetch(`${ZERODB_BASE}/zerodb/tables/${TABLE}/query`, {
-      method: 'POST',
-      headers: headers(),
-      body: JSON.stringify({
-        filter: {
-          logged_at: { $gte: today.toISOString() },
-        },
-        sort: { logged_at: 1 },
-        limit: 1000,
-      }),
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`ZeroDB query failed (${res.status}): ${err}`);
-    }
-
-    const data = await res.json();
-    const logs = data.rows ?? data;
-    const totalMl = (logs ?? []).reduce(
-      (sum: number, h: { amount_ml: number }) => sum + h.amount_ml,
-      0
+    const rows = await db.query(
+      TABLES.HYDRATION,
+      { logged_at: { $gte: todayStartISO } },
+      { limit: 200 },
     );
+
+    const logs = rows.map(strip);
+    const totalMl = rows.reduce((sum: number, r: any) => sum + r.amount_ml, 0);
 
     return NextResponse.json({ logs, totalMl });
   } catch (error) {

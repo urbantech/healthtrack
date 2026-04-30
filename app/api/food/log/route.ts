@@ -1,93 +1,66 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { db, TABLES } from '@/lib/zerodb';
 
-const ZERODB_BASE_URL = 'https://api.ainative.studio';
+const strip = (r: any) => {
+  const { _row_id, ...rest } = r;
+  return rest;
+};
 
-function zerodbHeaders(): HeadersInit {
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-  };
-}
-
+// ---------------------------------------------------------------------------
+// POST  - log a new meal
+// ---------------------------------------------------------------------------
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const { type, items, notes } = body;
 
     const now = new Date().toISOString();
-    const mealId = crypto.randomUUID();
-
-    // Build embedded items with their own IDs and the parent meal_id
-    const embeddedItems = (items ?? []).map((item: Record<string, unknown>) => ({
-      id: crypto.randomUUID(),
-      meal_id: mealId,
-      ...item,
-    }));
 
     const mealRow = {
-      id: mealId,
+      id: crypto.randomUUID(),
+      datetime: now,
       type,
       notes: notes ?? null,
-      datetime: now,
-      created_at: now,
-      items: embeddedItems,
+      items: (items ?? []).map((item: Record<string, unknown>) => ({
+        id: crypto.randomUUID(),
+        ...item,
+      })),
     };
 
-    const insertRes = await fetch(`${ZERODB_BASE_URL}/zerodb/tables/meals/rows`, {
-      method: 'POST',
-      headers: zerodbHeaders(),
-      body: JSON.stringify({ rows: [mealRow] }),
-    });
-
-    if (!insertRes.ok) {
-      const errBody = await insertRes.text();
-      throw new Error(`ZeroDB insert failed (${insertRes.status}): ${errBody}`);
-    }
+    await db.insert(TABLES.MEALS, mealRow);
 
     // Return the meal shaped to match the frontend Meal type
-    const responseMeal = {
-      id: mealRow.id,
-      datetime: mealRow.datetime,
-      type: mealRow.type,
-      notes: mealRow.notes,
-      created_at: mealRow.created_at,
+    return NextResponse.json({
+      ...mealRow,
       meal_items: mealRow.items,
-    };
-
-    return NextResponse.json(responseMeal);
+    });
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }
 
+// ---------------------------------------------------------------------------
+// GET   - return meals from the last 7 days
+// ---------------------------------------------------------------------------
 export async function GET() {
   try {
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const sevenDaysAgoISO = sevenDaysAgo.toISOString();
 
-    const queryRes = await fetch(`${ZERODB_BASE_URL}/zerodb/tables/meals/query`, {
-      method: 'POST',
-      headers: zerodbHeaders(),
-      body: JSON.stringify({
-        filter: {
-          datetime: { $gte: sevenDaysAgo.toISOString() },
-        },
-        sort: { datetime: -1 },
-      }),
-    });
+    const rows = await db.query(
+      TABLES.MEALS,
+      { datetime: { $gte: sevenDaysAgoISO } },
+      { limit: 100 },
+    );
 
-    if (!queryRes.ok) {
-      const errBody = await queryRes.text();
-      throw new Error(`ZeroDB query failed (${queryRes.status}): ${errBody}`);
-    }
-
-    const { rows } = await queryRes.json();
-
-    // Map each row: rename embedded items to meal_items for frontend compatibility
-    const meals = (rows ?? []).map((row: Record<string, unknown>) => {
-      const { items, ...rest } = row;
-      return { ...rest, meal_items: items ?? [] };
-    });
+    // Map items -> meal_items, strip _row_id, sort by datetime desc
+    const meals = (rows ?? [])
+      .map((row: any) => {
+        const { _row_id, items, ...rest } = row;
+        return { ...rest, meal_items: items ?? [] };
+      })
+      .sort((a: any, b: any) => new Date(b.datetime).getTime() - new Date(a.datetime).getTime());
 
     return NextResponse.json(meals);
   } catch (error) {

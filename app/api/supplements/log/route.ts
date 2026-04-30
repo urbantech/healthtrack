@@ -1,52 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { db, TABLES } from '@/lib/zerodb';
 
-const ZERODB_BASE = 'https://api.ainative.studio';
-
-/**
- * Helper to call the ZeroDB REST API with consistent auth and error handling.
- */
-async function zerodbFetch(path: string, body: Record<string, unknown>) {
-  const res = await fetch(`${ZERODB_BASE}${path}`, {
-    method: path.includes('/query') ? 'POST' : /rows$/.test(path) ? 'POST' : 'PUT',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`ZeroDB ${path} failed (${res.status}): ${detail}`);
-  }
-
-  return res.json();
-}
-
-async function zerodbQuery(table: string, filter: Record<string, unknown>) {
-  return zerodbFetch(`/zerodb/tables/${table}/query`, { filter });
-}
-
-async function zerodbInsert(table: string, rows: Record<string, unknown>[]) {
-  const res = await fetch(`${ZERODB_BASE}/zerodb/tables/${table}/rows`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${process.env.ZERODB_API_KEY}`,
-    },
-    body: JSON.stringify({ rows }),
-  });
-
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`ZeroDB insert into ${table} failed (${res.status}): ${detail}`);
-  }
-
-  return res.json();
-}
+const strip = (r: any) => {
+  const { _row_id, ...rest } = r;
+  return rest;
+};
 
 /**
- * GET — Return all active supplements with their recent logs (last 7 days).
+ * GET -- Return all active supplements with their recent logs (last 7 days).
  *
  * Since ZeroDB does not support relational joins, we issue two queries and
  * merge the supplement_logs onto each supplement in application code.
@@ -54,39 +15,40 @@ async function zerodbInsert(table: string, rows: Record<string, unknown>[]) {
 export async function GET() {
   try {
     // 1) Query active supplements
-    const supplementsResult = await zerodbQuery('supplements', {
-      is_active: true,
-    });
-    const supplements = supplementsResult.data ?? supplementsResult.rows ?? supplementsResult;
+    const supplements = await db.query(
+      TABLES.SUPPLEMENTS,
+      { is_active: true },
+      { limit: 100 },
+    );
 
-    if (!Array.isArray(supplements) || supplements.length === 0) {
+    if (supplements.length === 0) {
       return NextResponse.json([]);
     }
 
     // 2) Query supplement_logs from the last 7 days
     const sevenDaysAgo = new Date();
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
+    const sevenDaysAgoISO = sevenDaysAgo.toISOString();
 
-    const logsResult = await zerodbQuery('supplement_logs', {
-      taken_at: { $gte: sevenDaysAgo.toISOString() },
-    });
-    const logs = logsResult.data ?? logsResult.rows ?? logsResult;
+    const logs = await db.query(
+      TABLES.SUPPLEMENT_LOGS,
+      { taken_at: { $gte: sevenDaysAgoISO } },
+      { limit: 500 },
+    );
 
     // 3) Group logs by supplement_id for efficient merging
-    const logsBySupplementId: Record<string, typeof logs> = {};
-    if (Array.isArray(logs)) {
-      for (const log of logs) {
-        const sid = log.supplement_id;
-        if (!logsBySupplementId[sid]) {
-          logsBySupplementId[sid] = [];
-        }
-        logsBySupplementId[sid].push(log);
+    const logsBySupplementId: Record<string, any[]> = {};
+    for (const log of logs) {
+      const sid = log.supplement_id;
+      if (!logsBySupplementId[sid]) {
+        logsBySupplementId[sid] = [];
       }
+      logsBySupplementId[sid].push(strip(log));
     }
 
-    // 4) Merge logs onto their parent supplement
-    const merged = supplements.map((supplement: { id: string }) => ({
-      ...supplement,
+    // 4) Merge logs onto their parent supplement and strip _row_id
+    const merged = supplements.map((supplement: any) => ({
+      ...strip(supplement),
       supplement_logs: logsBySupplementId[supplement.id] ?? [],
     }));
 
@@ -97,56 +59,52 @@ export async function GET() {
 }
 
 /**
- * POST — Log a supplement intake (insert a new supplement_log row).
+ * POST -- Log a supplement intake (insert a new supplement_log row).
  */
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
-    const { supplementId, doseAmount, withFood, notes } = body;
+    const now = new Date().toISOString();
 
-    const row = {
+    const result = await db.insert(TABLES.SUPPLEMENT_LOGS, {
       id: crypto.randomUUID(),
-      supplement_id: supplementId,
-      dose_amount: doseAmount,
-      with_food: withFood ?? false,
-      notes: notes ?? null,
-      taken_at: new Date().toISOString(),
-    };
+      supplement_id: body.supplementId,
+      dose_amount: body.doseAmount,
+      with_food: body.withFood ?? false,
+      notes: body.notes ?? null,
+      taken_at: now,
+    });
 
-    await zerodbInsert('supplement_logs', [row]);
-
-    return NextResponse.json(row);
+    return NextResponse.json(strip(result.row_data));
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
 }
 
 /**
- * PUT — Create a new supplement definition.
+ * PUT -- Create a new supplement definition.
  */
 export async function PUT(req: NextRequest) {
   try {
     const body = await req.json();
-    const { name, brand, form, doseAmount, doseUnit, frequency, purpose, notes } = body;
+    const now = new Date().toISOString();
 
-    const row = {
+    const result = await db.insert(TABLES.SUPPLEMENTS, {
       id: crypto.randomUUID(),
-      name,
-      brand: brand ?? null,
-      form: form ?? 'capsule',
-      dose_amount: doseAmount,
-      dose_unit: doseUnit,
-      frequency,
-      purpose: purpose ?? null,
-      notes: notes ?? null,
+      name: body.name,
+      brand: body.brand ?? null,
+      form: body.form ?? 'capsule',
+      dose_amount: body.doseAmount,
+      dose_unit: body.doseUnit,
+      frequency: body.frequency,
+      purpose: body.purpose ?? null,
+      notes: body.notes ?? null,
       is_active: true,
-      start_date: new Date().toISOString(),
-      created_at: new Date().toISOString(),
-    };
+      start_date: now,
+      created_at: now,
+    });
 
-    await zerodbInsert('supplements', [row]);
-
-    return NextResponse.json(row);
+    return NextResponse.json(strip(result.row_data));
   } catch (error) {
     return NextResponse.json({ error: String(error) }, { status: 500 });
   }
